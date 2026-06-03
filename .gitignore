@@ -1,4 +1,5 @@
 *.md
+daily_option_oi_history.csv
 __pycache__/
 *.pyc
 .idea/
