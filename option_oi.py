@@ -678,6 +678,114 @@ def _strategy_reference_from_row(row: pd.Series) -> pd.Series:
     )
 
 
+def _best_confluence_zone_from_row(
+    row: pd.Series,
+    confluence_threshold_pct: float,
+) -> pd.Series:
+    price = _float_or_none(row.get("last_close"))
+    if price in (None, 0):
+        return pd.Series(
+            {
+                "confluence_zone_low": None,
+                "confluence_zone_high": None,
+                "confluence_zone_mid": None,
+                "confluence_zone_width_pct": None,
+                "confluence_component_count": 0,
+                "confluence_level_labels": "",
+                "confluence_note": "No valid reference price for confluence zone.",
+            }
+        )
+
+    levels = []
+    for label, value in [
+        ("VP_VAL", row.get("vp_val")),
+        ("VP_POC", row.get("vp_poc")),
+        ("VP_VAH", row.get("vp_vah")),
+        ("PUT_WALL", row.get("put_wall_strike")),
+        ("CALL_WALL", row.get("call_wall_strike")),
+    ]:
+        numeric = _float_or_none(value)
+        if numeric is not None:
+            levels.append((label, numeric))
+
+    if not levels:
+        return pd.Series(
+            {
+                "confluence_zone_low": None,
+                "confluence_zone_high": None,
+                "confluence_zone_mid": None,
+                "confluence_zone_width_pct": None,
+                "confluence_component_count": 0,
+                "confluence_level_labels": "",
+                "confluence_note": "No valid VP or wall levels for confluence zone.",
+            }
+        )
+
+    sorted_levels = sorted(levels, key=lambda item: item[1])
+    max_width_pct = confluence_threshold_pct * 100
+    best_cluster = None
+
+    for start_idx in range(len(sorted_levels)):
+        for end_idx in range(start_idx, len(sorted_levels)):
+            cluster = sorted_levels[start_idx : end_idx + 1]
+            low = cluster[0][1]
+            high = cluster[-1][1]
+            mid = (low + high) / 2
+            width_pct = abs((high - low) / price) * 100 if price else None
+            if width_pct is None or width_pct > max_width_pct:
+                continue
+
+            distance_to_price_pct = abs((mid - price) / price) * 100
+            candidate = {
+                "cluster": cluster,
+                "low": low,
+                "high": high,
+                "mid": mid,
+                "width_pct": width_pct,
+                "count": len(cluster),
+                "distance_to_price_pct": distance_to_price_pct,
+            }
+            if best_cluster is None:
+                best_cluster = candidate
+                continue
+
+            if candidate["count"] > best_cluster["count"]:
+                best_cluster = candidate
+            elif candidate["count"] == best_cluster["count"]:
+                if candidate["width_pct"] < best_cluster["width_pct"]:
+                    best_cluster = candidate
+                elif candidate["width_pct"] == best_cluster["width_pct"]:
+                    if candidate["distance_to_price_pct"] < best_cluster["distance_to_price_pct"]:
+                        best_cluster = candidate
+
+    if best_cluster is None:
+        nearest_label, nearest_value = min(sorted_levels, key=lambda item: abs(item[1] - price))
+        return pd.Series(
+            {
+                "confluence_zone_low": nearest_value,
+                "confluence_zone_high": nearest_value,
+                "confluence_zone_mid": nearest_value,
+                "confluence_zone_width_pct": 0.0,
+                "confluence_component_count": 1,
+                "confluence_level_labels": nearest_label,
+                "confluence_note": "No tight multi-level overlap; nearest single level shown.",
+            }
+        )
+
+    labels = ", ".join(label for label, _ in best_cluster["cluster"])
+    return pd.Series(
+        {
+            "confluence_zone_low": best_cluster["low"],
+            "confluence_zone_high": best_cluster["high"],
+            "confluence_zone_mid": best_cluster["mid"],
+            "confluence_zone_width_pct": best_cluster["width_pct"],
+            "confluence_component_count": best_cluster["count"],
+            "confluence_level_labels": labels,
+            "confluence_note": f"Best overlap within {max_width_pct:.2f}% width.",
+        }
+    )
+
+
 def _combine_walls_with_volume_profile(
     aggregate_wall: pd.DataFrame,
     volume_profile: pd.DataFrame,
@@ -718,6 +826,11 @@ def _combine_walls_with_volume_profile(
 
     strategy_cols = merged.apply(_strategy_reference_from_row, axis=1)
     merged = pd.concat([merged, strategy_cols], axis=1)
+    confluence_cols = merged.apply(
+        lambda row: _best_confluence_zone_from_row(row, confluence_threshold_pct),
+        axis=1,
+    )
+    merged = pd.concat([merged, confluence_cols], axis=1)
 
     columns = [
         "symbol",
@@ -736,6 +849,13 @@ def _combine_walls_with_volume_profile(
         "call_wall_near_vah",
         "put_wall_near_val",
         "wall_range_width_pct",
+        "confluence_zone_low",
+        "confluence_zone_high",
+        "confluence_zone_mid",
+        "confluence_zone_width_pct",
+        "confluence_component_count",
+        "confluence_level_labels",
+        "confluence_note",
         "structure_signal",
         "strategy_reference",
         "risk_note",
@@ -899,6 +1019,19 @@ async def generate_portfolio_oi_report(
         ]
 
         if include_volume_profile:
+            confluence_summary = wall_vp_strategy[
+                [
+                    "symbol",
+                    "last_close",
+                    "confluence_zone_low",
+                    "confluence_zone_high",
+                    "confluence_zone_mid",
+                    "confluence_zone_width_pct",
+                    "confluence_component_count",
+                    "confluence_level_labels",
+                    "confluence_note",
+                ]
+            ].copy() if not wall_vp_strategy.empty else pd.DataFrame()
             strike_header = md[-2:]
             md = md[:-2]
             md.extend(
@@ -911,6 +1044,12 @@ async def generate_portfolio_oi_report(
                     ),
                     "",
                     _df_to_markdown(volume_profile_summary, decimals=2),
+                    "",
+                    "## Best Confluence Zone",
+                    "",
+                    "> Tightest overlap among VP levels and option walls.",
+                    "",
+                    _df_to_markdown(confluence_summary, decimals=2),
                     "",
                     "## Wall + Volume Profile Strategy Reference",
                     "",

@@ -1,5 +1,6 @@
 *.md
 daily_option_oi_history.csv
+daily_option_oi.sqlite
 __pycache__/
 *.pyc
 .idea/

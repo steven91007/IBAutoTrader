@@ -1,0 +1,5 @@
+# One symbol per line.
+# The daily OI automation reads this file when no symbols are passed on the CLI.
+
+NVDA
+TSLA
