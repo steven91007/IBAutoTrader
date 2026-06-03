@@ -336,6 +336,19 @@ def generate_cpapi_option_oi_report(
         volume_profile_summary,
         confluence_threshold_pct=confluence_threshold_pct,
     )
+    confluence_summary = wall_vp_strategy[
+        [
+            "symbol",
+            "last_close",
+            "confluence_zone_low",
+            "confluence_zone_high",
+            "confluence_zone_mid",
+            "confluence_zone_width_pct",
+            "confluence_component_count",
+            "confluence_level_labels",
+            "confluence_note",
+        ]
+    ].copy() if not wall_vp_strategy.empty else pd.DataFrame()
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     md = [
@@ -362,6 +375,12 @@ def generate_cpapi_option_oi_report(
         f"> Volume profile: {vp_period}, {vp_bar}, value area {vp_value_area_pct:.0%}.",
         "",
         _df_to_markdown(volume_profile_summary, decimals=2),
+        "",
+        "## Best Confluence Zone",
+        "",
+        "> Tightest overlap among VP levels and option walls.",
+        "",
+        _df_to_markdown(confluence_summary, decimals=2),
         "",
         "## Wall + Volume Profile Strategy Reference",
         "",

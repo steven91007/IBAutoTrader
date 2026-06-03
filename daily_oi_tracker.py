@@ -3,7 +3,7 @@ Daily option open-interest tracker for Interactive Brokers via ib_async.
 
 This tracker extends the one-shot OI snapshot flow by:
 1. Fetching OI snapshots for explicitly requested symbols.
-2. Appending/upserting daily contract-level rows into a CSV history file.
+2. Upserting contract-level rows into a SQLite history database.
 3. Comparing today's rows against the most recent prior snapshot date.
 4. Writing a Markdown report focused on day-over-day OI change.
 """
@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
@@ -38,7 +39,16 @@ HISTORY_COLUMNS = [
     "last",
     "underlying_price",
 ]
+RUN_STATUS_COLUMNS = [
+    "started_at",
+    "finished_at",
+    "symbols",
+    "status",
+    "message",
+    "report_path",
+]
 UNIQUE_KEY = ["snapshot_date", "symbol", "expiration", "strike", "right"]
+DEFAULT_SYMBOLS_FILE = "tracked_symbols.txt"
 
 
 def _normalize_symbols(symbols: list[str]) -> list[str]:
@@ -53,19 +63,99 @@ def _normalize_symbols(symbols: list[str]) -> list[str]:
     return normalized
 
 
+def _load_symbols_from_file(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+
+    symbols = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        value = line.strip()
+        if not value or value.startswith("#"):
+            continue
+        symbols.append(value)
+    return _normalize_symbols(symbols)
+
+
+def _resolve_symbols(symbols: list[str], symbols_file: str | None, output_dir: str) -> list[str]:
+    direct = _normalize_symbols(symbols)
+    if direct:
+        return direct
+
+    if not symbols_file:
+        return []
+
+    file_path = Path(symbols_file)
+    if not file_path.is_absolute():
+        file_path = Path(output_dir) / file_path
+    return _load_symbols_from_file(file_path)
+
+
 def _empty_history() -> pd.DataFrame:
     return pd.DataFrame(columns=HISTORY_COLUMNS)
 
 
-def _load_history(path: Path) -> pd.DataFrame:
-    if not path.exists():
-        return _empty_history()
+def _connect_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS oi_snapshots (
+            snapshot_date TEXT NOT NULL,
+            snapshot_timestamp TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            expiration TEXT NOT NULL,
+            strike REAL NOT NULL,
+            right TEXT NOT NULL,
+            open_interest REAL,
+            option_volume REAL,
+            implied_vol REAL,
+            bid REAL,
+            ask REAL,
+            last REAL,
+            underlying_price REAL,
+            PRIMARY KEY (snapshot_date, symbol, expiration, strike, right)
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tracker_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            symbols TEXT NOT NULL,
+            status TEXT NOT NULL,
+            message TEXT,
+            report_path TEXT
+        )
+        """
+    )
+    conn.commit()
+    return conn
 
-    history = pd.read_csv(path)
-    for column in HISTORY_COLUMNS:
-        if column not in history.columns:
-            history[column] = pd.NA
-    history = history[HISTORY_COLUMNS].copy()
+
+def _load_history_from_db(conn: sqlite3.Connection) -> pd.DataFrame:
+    query = """
+    SELECT
+        snapshot_date,
+        snapshot_timestamp,
+        symbol,
+        expiration,
+        strike,
+        right,
+        open_interest,
+        option_volume,
+        implied_vol,
+        bid,
+        ask,
+        last,
+        underlying_price
+    FROM oi_snapshots
+    ORDER BY snapshot_date, symbol, expiration, strike, right
+    """
+    history = pd.read_sql_query(query, conn)
+    if history.empty:
+        return _empty_history()
 
     history["snapshot_date"] = history["snapshot_date"].astype("string")
     history["snapshot_timestamp"] = history["snapshot_timestamp"].astype("string")
@@ -85,7 +175,7 @@ def _load_history(path: Path) -> pd.DataFrame:
     ]
     for column in numeric_columns:
         history[column] = pd.to_numeric(history[column], errors="coerce")
-    return history
+    return history[HISTORY_COLUMNS].copy()
 
 
 def _prepare_snapshot(raw: pd.DataFrame, snapshot_at: datetime) -> pd.DataFrame:
@@ -102,28 +192,98 @@ def _prepare_snapshot(raw: pd.DataFrame, snapshot_at: datetime) -> pd.DataFrame:
     return snapshot[HISTORY_COLUMNS].copy()
 
 
-def _merge_history(history: pd.DataFrame, snapshot: pd.DataFrame) -> pd.DataFrame:
-    combined = pd.concat([history, snapshot], ignore_index=True)
-    if combined.empty:
-        return _empty_history()
+def _save_snapshot_to_db(conn: sqlite3.Connection, snapshot: pd.DataFrame) -> None:
+    if snapshot.empty:
+        return
 
-    combined["_sort_ts"] = pd.to_datetime(combined["snapshot_timestamp"], errors="coerce")
-    combined = combined.sort_values(
-        UNIQUE_KEY + ["_sort_ts"],
-        kind="stable",
+    rows = [
+        tuple(None if pd.isna(value) else value for value in row)
+        for row in snapshot.itertuples(index=False, name=None)
+    ]
+    conn.executemany(
+        """
+        INSERT INTO oi_snapshots (
+            snapshot_date,
+            snapshot_timestamp,
+            symbol,
+            expiration,
+            strike,
+            right,
+            open_interest,
+            option_volume,
+            implied_vol,
+            bid,
+            ask,
+            last,
+            underlying_price
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(snapshot_date, symbol, expiration, strike, right) DO UPDATE SET
+            snapshot_timestamp = excluded.snapshot_timestamp,
+            open_interest = excluded.open_interest,
+            option_volume = excluded.option_volume,
+            implied_vol = excluded.implied_vol,
+            bid = excluded.bid,
+            ask = excluded.ask,
+            last = excluded.last,
+            underlying_price = excluded.underlying_price
+        """,
+        rows,
     )
-    combined = combined.drop_duplicates(subset=UNIQUE_KEY, keep="last")
-    combined = combined.drop(columns="_sort_ts")
-    combined = combined.sort_values(
-        ["snapshot_date", "symbol", "expiration", "strike", "right"],
-        kind="stable",
-    ).reset_index(drop=True)
-    return combined
+    conn.commit()
 
 
-def _save_history(history: pd.DataFrame, path: Path) -> None:
+def _save_history_csv(history: pd.DataFrame, path: Path | None) -> None:
+    if path is None:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     history.to_csv(path, index=False, encoding="utf-8")
+
+
+def _start_run(
+    conn: sqlite3.Connection,
+    *,
+    started_at: datetime,
+    symbols: list[str],
+) -> int:
+    cursor = conn.execute(
+        """
+        INSERT INTO tracker_runs (started_at, symbols, status)
+        VALUES (?, ?, ?)
+        """,
+        (
+            started_at.strftime("%Y-%m-%d %H:%M:%S"),
+            ",".join(symbols),
+            "RUNNING",
+        ),
+    )
+    conn.commit()
+    return int(cursor.lastrowid)
+
+
+def _finish_run(
+    conn: sqlite3.Connection,
+    run_id: int,
+    *,
+    finished_at: datetime,
+    status: str,
+    message: str,
+    report_path: Path | None,
+) -> None:
+    conn.execute(
+        """
+        UPDATE tracker_runs
+        SET finished_at = ?, status = ?, message = ?, report_path = ?
+        WHERE id = ?
+        """,
+        (
+            finished_at.strftime("%Y-%m-%d %H:%M:%S"),
+            status,
+            message,
+            str(report_path.resolve()) if report_path else None,
+            run_id,
+        ),
+    )
+    conn.commit()
 
 
 def _build_today_comparison(history: pd.DataFrame, snapshot_date: str) -> pd.DataFrame:
@@ -304,7 +464,7 @@ def _new_contracts_summary(today: pd.DataFrame) -> pd.DataFrame:
 def _build_markdown_report(
     *,
     snapshot_at: datetime,
-    history_path: Path,
+    db_path: Path,
     symbols: list[str],
     today: pd.DataFrame,
     skipped: list[dict[str, str]],
@@ -320,7 +480,7 @@ def _build_markdown_report(
         "",
         f"> Generated: {snapshot_at.strftime('%Y-%m-%d %H:%M:%S')}",
         f"> Symbols: {', '.join(symbols)}",
-        f"> History CSV: {history_path.resolve()}",
+        f"> SQLite DB: {db_path.resolve()}",
         "",
         "## Symbol Summary",
         "",
@@ -406,32 +566,52 @@ def _build_markdown_report(
 
 async def generate_daily_oi_change_report(
     *,
-    symbols: list[str],
+    symbols: list[str] | None = None,
+    symbols_file: str | None = DEFAULT_SYMBOLS_FILE,
     host: str = "127.0.0.1",
     port: int = 7497,
     client_id: int = 8,
     output_dir: str = ".",
-    history_csv: str = "daily_option_oi_history.csv",
+    db_path: str = "daily_option_oi.sqlite",
+    history_csv: str | None = "daily_option_oi_history.csv",
     max_expirations: int = 2,
     strikes_each_side: int = 10,
     snapshot_wait: float = 4.0,
     top_n: int = 10,
 ) -> Path | None:
-    symbols = _normalize_symbols(symbols)
+    output_path = Path(output_dir)
+    symbols = _resolve_symbols(symbols or [], symbols_file, output_dir)
     if not symbols:
-        raise ValueError("At least one symbol is required.")
+        raise ValueError("At least one symbol is required, either directly or via symbols file.")
+
+    db_file = Path(db_path)
+    if not db_file.is_absolute():
+        db_file = output_path / db_file
+
+    history_file = None
+    if history_csv:
+        history_file = Path(history_csv)
+        if not history_file.is_absolute():
+            history_file = output_path / history_file
+
+    conn = _connect_db(db_file)
+    snapshot_at = datetime.now()
+    run_id = _start_run(conn, started_at=snapshot_at, symbols=symbols)
 
     client = IBClient(host=host, port=port, client_id=client_id)
     connected = await client.connect()
     if not connected:
+        _finish_run(
+            conn,
+            run_id,
+            finished_at=datetime.now(),
+            status="FAILED",
+            message="Failed to connect to TWS / IB Gateway.",
+            report_path=None,
+        )
+        conn.close()
         log.error("Failed to connect to TWS / IB Gateway.")
         return None
-
-    snapshot_at = datetime.now()
-    output_path = Path(output_dir)
-    history_path = Path(history_csv)
-    if not history_path.is_absolute():
-        history_path = output_path / history_path
 
     try:
         analyzer = OptionOIAnalyzer(client.ib)
@@ -460,22 +640,31 @@ async def generate_daily_oi_change_report(
             await asyncio.sleep(1)
 
         if not raw_frames:
+            _finish_run(
+                conn,
+                run_id,
+                finished_at=datetime.now(),
+                status="NO_DATA",
+                message="No option OI snapshots were collected.",
+                report_path=None,
+            )
             log.warning("No option OI snapshots were collected.")
             return None
 
         snapshot = pd.concat(raw_frames, ignore_index=True)
-        history = _load_history(history_path)
-        merged_history = _merge_history(history, snapshot)
-        _save_history(merged_history, history_path)
+        _save_snapshot_to_db(conn, snapshot)
+
+        history = _load_history_from_db(conn)
+        _save_history_csv(history, history_file)
 
         today = _build_today_comparison(
-            merged_history,
+            history,
             snapshot_date=snapshot_at.strftime("%Y-%m-%d"),
         )
 
         markdown = _build_markdown_report(
             snapshot_at=snapshot_at,
-            history_path=history_path,
+            db_path=db_file,
             symbols=symbols,
             today=today,
             skipped=skipped,
@@ -484,20 +673,35 @@ async def generate_daily_oi_change_report(
         report_path = output_path / f"daily_option_oi_change_{snapshot_at.strftime('%Y%m%d_%H%M')}.md"
         output_path.mkdir(parents=True, exist_ok=True)
         report_path.write_text(markdown, encoding="utf-8")
+
+        _finish_run(
+            conn,
+            run_id,
+            finished_at=datetime.now(),
+            status="OK",
+            message=f"Tracked {len(symbols)} symbols.",
+            report_path=report_path,
+        )
+
         print(f"Daily option OI change report saved: {report_path.resolve()}")
-        print(f"OI history CSV saved: {history_path.resolve()}")
+        print(f"OI history SQLite saved: {db_file.resolve()}")
+        if history_file is not None:
+            print(f"OI history CSV snapshot saved: {history_file.resolve()}")
         return report_path
     finally:
         client.disconnect()
+        conn.close()
 
 
 def _parse_args():
     parser = argparse.ArgumentParser(description="Track daily option OI changes for explicit symbols.")
-    parser.add_argument("symbols", nargs="+", help="Symbols to track, for example: NVDA AAPL TSLA")
+    parser.add_argument("symbols", nargs="*", help="Symbols to track, for example: NVDA AAPL TSLA")
+    parser.add_argument("--symbols-file", default=DEFAULT_SYMBOLS_FILE, help="Optional tracked-symbols file used when no symbols are passed.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7497)
     parser.add_argument("--client-id", type=int, default=8)
     parser.add_argument("--output-dir", default=".")
+    parser.add_argument("--db-path", default="daily_option_oi.sqlite")
     parser.add_argument("--history-csv", default="daily_option_oi_history.csv")
     parser.add_argument("--expirations", type=int, default=2)
     parser.add_argument("--strikes", type=int, default=10, help="Strikes each side around current price.")
@@ -512,10 +716,12 @@ if __name__ == "__main__":
     asyncio.run(
         generate_daily_oi_change_report(
             symbols=args.symbols,
+            symbols_file=args.symbols_file,
             host=args.host,
             port=args.port,
             client_id=args.client_id,
             output_dir=args.output_dir,
+            db_path=args.db_path,
             history_csv=args.history_csv,
             max_expirations=args.expirations,
             strikes_each_side=args.strikes,
