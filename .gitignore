@@ -1,6 +1,10 @@
 *.md
 daily_option_oi_history.csv
 daily_option_oi.sqlite
+option_wall_oi.sqlite
+oi_dashboard.html
+option_wall_oi_pie_*.html
+option_wall_oi_*.csv
 __pycache__/
 *.pyc
 .idea/

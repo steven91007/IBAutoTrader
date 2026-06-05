@@ -2,4 +2,9 @@
 # The daily OI automation reads this file when no symbols are passed on the CLI.
 
 NVDA
+AVGO
 TSLA
+TSM
+AMZN
+APLE
+QCOM

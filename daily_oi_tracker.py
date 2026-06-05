@@ -20,6 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from ib_client import IBClient
+from oi_dashboard import generate_dashboard
 from option_oi import OptionOIAnalyzer, _df_to_markdown
 
 log = logging.getLogger(__name__)
@@ -574,6 +575,7 @@ async def generate_daily_oi_change_report(
     output_dir: str = ".",
     db_path: str = "daily_option_oi.sqlite",
     history_csv: str | None = "daily_option_oi_history.csv",
+    dashboard_output: str | None = "oi_dashboard.html",
     max_expirations: int = 2,
     strikes_each_side: int = 10,
     snapshot_wait: float = 4.0,
@@ -593,6 +595,12 @@ async def generate_daily_oi_change_report(
         history_file = Path(history_csv)
         if not history_file.is_absolute():
             history_file = output_path / history_file
+
+    dashboard_file = None
+    if dashboard_output:
+        dashboard_file = Path(dashboard_output)
+        if not dashboard_file.is_absolute():
+            dashboard_file = output_path / dashboard_file
 
     conn = _connect_db(db_file)
     snapshot_at = datetime.now()
@@ -687,6 +695,9 @@ async def generate_daily_oi_change_report(
         print(f"OI history SQLite saved: {db_file.resolve()}")
         if history_file is not None:
             print(f"OI history CSV snapshot saved: {history_file.resolve()}")
+        if dashboard_file is not None:
+            generate_dashboard(db_path=str(db_file), output_path=str(dashboard_file))
+            print(f"OI dashboard saved: {dashboard_file.resolve()}")
         return report_path
     finally:
         client.disconnect()
@@ -703,6 +714,7 @@ def _parse_args():
     parser.add_argument("--output-dir", default=".")
     parser.add_argument("--db-path", default="daily_option_oi.sqlite")
     parser.add_argument("--history-csv", default="daily_option_oi_history.csv")
+    parser.add_argument("--dashboard-output", default="oi_dashboard.html", help="HTML dashboard output path. Use an empty string to skip.")
     parser.add_argument("--expirations", type=int, default=2)
     parser.add_argument("--strikes", type=int, default=10, help="Strikes each side around current price.")
     parser.add_argument("--snapshot-wait", type=float, default=4.0)
@@ -723,6 +735,7 @@ if __name__ == "__main__":
             output_dir=args.output_dir,
             db_path=args.db_path,
             history_csv=args.history_csv,
+            dashboard_output=args.dashboard_output or None,
             max_expirations=args.expirations,
             strikes_each_side=args.strikes,
             snapshot_wait=args.snapshot_wait,
